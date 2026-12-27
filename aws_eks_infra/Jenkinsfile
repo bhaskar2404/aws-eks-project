@@ -1,0 +1,127 @@
+// Infrastructure pipeline. Never used for application releases.
+pipeline {
+    agent none
+
+    parameters {
+        choice(name: 'ACTION', choices: ['plan', 'apply', 'destroy'], description: 'apply and destroy need approval and run only on dev, test or prod')
+    }
+
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout()
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    environment {
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT         = 'false'
+        AWS_REGION       = 'us-east-1'
+        TF_DIR           = 'aws_eks_infra/terraform'
+    }
+
+    stages {
+        stage('Check and plan') {
+            agent { label 'terraform' }
+            stages {
+                stage('Checkout') {
+                    steps {
+                        deleteDir()
+                        checkout scm
+                    }
+                }
+                stage('Select environment') {
+                    steps {
+                        script {
+                            // A pull request is planned against its target branch.
+                            def branchName = env.CHANGE_TARGET ?: env.BRANCH_NAME
+                            def target = [dev: 'dev', test: 'staging', prod: 'production'][branchName]
+                            if (!target) { error("No environment for branch ${branchName}") }
+                            env.ENVIRONMENT = target
+                        }
+                    }
+                }
+                stage('Format') {
+                    steps { sh 'terraform -chdir=$TF_DIR fmt -check -recursive' }
+                }
+                stage('Validate and test') {
+                    steps {
+                        sh '''
+                            terraform -chdir=$TF_DIR init -backend=false
+                            terraform -chdir=$TF_DIR validate
+                            terraform -chdir=$TF_DIR test
+                            terraform -chdir=$TF_DIR/modules/vpc init -backend=false
+                            terraform -chdir=$TF_DIR/modules/vpc test
+                        '''
+                    }
+                }
+                stage('Plan') {
+                    steps {
+                        script {
+                            if (params.ACTION == 'destroy' && env.ENVIRONMENT == 'production') {
+                                error('Destroying production is not allowed from this pipeline')
+                            }
+                            def destroyFlag = params.ACTION == 'destroy' ? '-destroy ' : ''
+                            tfInit()
+                            def code = sh(returnStatus: true, script:
+                                'terraform -chdir=$TF_DIR plan -lock-timeout=5m -detailed-exitcode ' + destroyFlag +
+                                '-var-file=environments/$ENVIRONMENT.tfvars -out=tfplan')
+                            // 0 = no changes, 1 = error, 2 = changes
+                            if (code == 1) { error('terraform plan failed') }
+                            env.HAS_CHANGES = (code == 2).toString()
+                            sh 'terraform -chdir=$TF_DIR show -no-color tfplan > plan.txt'
+                        }
+                        archiveArtifacts artifacts: 'plan.txt'
+                        stash name: 'plan', includes: 'aws_eks_infra/terraform/tfplan,aws_eks_infra/terraform/.terraform.lock.hcl'
+                    }
+                }
+            }
+        }
+
+        stage('Approval') {
+            when {
+                beforeInput true
+                allOf {
+                    anyOf { branch 'dev'; branch 'test'; branch 'prod' }
+                    expression { params.ACTION != 'plan' && env.HAS_CHANGES == 'true' }
+                }
+            }
+            options { timeout(time: 4, unit: 'HOURS') }
+            // Approve continues. Abort (reject) or timeout ends the pipeline here.
+            input {
+                message "Review plan.txt. Run ${params.ACTION} on ${env.ENVIRONMENT}?"
+                ok 'Approve'
+                submitter 'infra-approvers'
+            }
+            steps { echo 'Approved' }
+        }
+
+        stage('Apply or destroy') {
+            when {
+                beforeAgent true
+                allOf {
+                    anyOf { branch 'dev'; branch 'test'; branch 'prod' }
+                    expression { params.ACTION != 'plan' && env.HAS_CHANGES == 'true' }
+                }
+            }
+            agent { label 'terraform' }
+            steps {
+                deleteDir()
+                checkout scm
+                unstash 'plan'
+                script { tfInit() }
+                // Runs exactly the reviewed plan, whether it creates or destroys.
+                sh 'terraform -chdir=$TF_DIR apply -lock-timeout=5m tfplan'
+            }
+        }
+    }
+}
+
+def tfInit() {
+    sh '''
+        ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+        terraform -chdir=$TF_DIR init -reconfigure \
+          -backend-config=environments/$ENVIRONMENT.backend.hcl \
+          -backend-config="bucket=orders-tfstate-$ACCOUNT-$AWS_REGION"
+    '''
+}

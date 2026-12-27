@@ -1,0 +1,14 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/orders
+    username: orders
+    password: local-only
+  kafka:
+    bootstrap-servers: localhost:9092
+
+app:
+  aws:
+    region: us-east-1
+    endpoint: http://localhost:4566
+  sns:
+    topic-arn: arn:aws:sns:us-east-1:000000000000:orders-local-order-notifications

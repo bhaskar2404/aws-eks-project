@@ -1,0 +1,21 @@
+# Secrets are mounted as files by the Secrets Store CSI driver (Phase 10).
+spring:
+  config:
+    import: configtree:/mnt/secrets/
+  datasource:
+    url: jdbc:postgresql://${DB_HOST}:5432/${DB_NAME}?sslmode=require
+    username: ${username}
+    password: ${password}
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS}
+    properties:
+      security.protocol: SASL_SSL
+      sasl.mechanism: AWS_MSK_IAM
+      sasl.jaas.config: software.amazon.msk.auth.iam.IAMLoginModule required;
+      sasl.client.callback.handler.class: software.amazon.msk.auth.iam.IAMClientCallbackHandler
+
+app:
+  aws:
+    region: ${AWS_REGION:us-east-1}
+  sns:
+    topic-arn: ${SNS_TOPIC_ARN}

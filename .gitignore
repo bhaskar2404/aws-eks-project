@@ -2,3 +2,7 @@
 *.tfplan
 *.tfstate*
 crash.log
+target/
+.idea/
+*.iml
+.DS_Store
