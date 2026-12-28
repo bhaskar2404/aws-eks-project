@@ -1,0 +1,59 @@
+// Local practice pipeline: creates or destroys terraform/local on Floci. No real AWS.
+pipeline {
+    agent any
+
+    parameters {
+        choice(name: 'ACTION', choices: ['plan', 'apply', 'destroy'], description: 'What to do on Floci')
+    }
+
+    options {
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    environment {
+        PATH             = "/opt/homebrew/bin:/usr/local/bin:${env.PATH}"
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT         = 'false'
+        TF_DIR           = 'aws_eks_infra/terraform/local'
+    }
+
+    stages {
+        stage('Check Floci') {
+            steps { sh 'curl -s -o /dev/null http://localhost:4566 || { echo "Floci is not running"; exit 1; }' }
+        }
+        stage('Format') {
+            steps { sh 'terraform -chdir=$TF_DIR fmt -check' }
+        }
+        stage('Init and validate') {
+            steps {
+                sh '''
+                    terraform -chdir=$TF_DIR init
+                    terraform -chdir=$TF_DIR validate
+                '''
+            }
+        }
+        stage('Plan') {
+            steps {
+                script {
+                    def flag = params.ACTION == 'destroy' ? '-destroy' : ''
+                    sh "terraform -chdir=\$TF_DIR plan ${flag} -out=tfplan"
+                }
+            }
+        }
+        stage('Approval') {
+            when { expression { params.ACTION != 'plan' } }
+            steps {
+                // "Abort" rejects and ends the pipeline.
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: "Run ${params.ACTION} on Floci?", ok: 'Approve'
+                }
+            }
+        }
+        stage('Apply or destroy') {
+            when { expression { params.ACTION != 'plan' } }
+            steps { sh 'terraform -chdir=$TF_DIR apply tfplan' }
+        }
+    }
+    // The workspace is deliberately kept: it holds the local Terraform state.
+}

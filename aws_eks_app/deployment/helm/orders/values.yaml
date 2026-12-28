@@ -1,0 +1,14 @@
+image:
+  repository: orders
+  tag: latest
+replicas: 2
+servicePort: 8088
+# Local dummy values only. Real environments use Secrets Manager.
+env:
+  SPRING_PROFILES_ACTIVE: local
+  SERVER_PORT: "8080"
+  SPRING_DATASOURCE_URL: jdbc:postgresql://host.docker.internal:5432/orders
+  SPRING_KAFKA_BOOTSTRAP_SERVERS: host.docker.internal:29092
+  APP_AWS_ENDPOINT: http://host.docker.internal:4566
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test

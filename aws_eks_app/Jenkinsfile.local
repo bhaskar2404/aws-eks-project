@@ -1,0 +1,44 @@
+// Deploys the app to Docker Desktop Kubernetes. No Terraform here.
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    environment {
+        PATH = "/opt/homebrew/bin:/usr/local/bin:${env.PATH}"
+        KUBE = 'docker-desktop'   // never deploys to any other cluster
+        TAG  = "${env.BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Build and test') {
+            steps { dir('aws_eks_app') { sh 'mvn -B clean verify' } }
+        }
+        stage('Docker build') {
+            steps { dir('aws_eks_app') { sh 'docker build -t orders:$TAG .' } }
+        }
+        stage('Approval') {
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: "Deploy orders:${env.TAG}?", ok: 'Approve'
+                }
+            }
+        }
+        stage('Helm deploy') {
+            steps {
+                // --atomic rolls back if the pods do not become healthy.
+                sh '''
+                    helm upgrade --install orders aws_eks_app/deployment/helm/orders \
+                      --kube-context $KUBE --namespace orders --create-namespace \
+                      --set image.tag=$TAG --atomic --timeout 5m
+                '''
+            }
+        }
+        stage('Smoke test') {
+            steps { sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8088/actuator/health' }
+        }
+    }
+}
