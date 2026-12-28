@@ -29,11 +29,11 @@ pipeline {
         }
         stage('Helm deploy') {
             steps {
-                // --atomic rolls back if the pods do not become healthy.
+                // --rollback-on-failure rolls back if the pods do not become healthy.
                 sh '''
                     helm upgrade --install orders aws_eks_app/deployment/helm/orders \
                       --kube-context $KUBE --namespace orders --create-namespace \
-                      --set image.tag=$TAG --atomic --timeout 5m
+                      --set image.tag=$TAG --rollback-on-failure --timeout 5m
                 '''
             }
         }
