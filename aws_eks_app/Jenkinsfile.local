@@ -1,6 +1,10 @@
-// Blue-green deployment to Docker Desktop Kubernetes. No Terraform here.
+// Canary or blue-green deployment to Docker Desktop Kubernetes. No Terraform here.
 pipeline {
     agent any
+
+    parameters {
+        choice(name: 'STRATEGY', choices: ['canary', 'blueGreen'], description: 'How to release')
+    }
 
     options {
         disableConcurrentBuilds()
@@ -21,34 +25,30 @@ pipeline {
         stage('Docker build') {
             steps { dir('aws_eks_app') { sh 'docker build -t orders:$TAG .' } }
         }
-        stage('Deploy green') {
+        stage('Deploy new version') {
             steps {
                 script { env.DEPLOYED = 'true' }
-                // Client-side apply keeps the selector that Argo Rollouts adds to the Services.
                 sh '''
+                    REPLICAS=2
+                    if [ "$STRATEGY" = canary ]; then REPLICAS=4; fi
                     helm upgrade --install orders aws_eks_app/deployment/helm/orders \
                       --kube-context $KUBE --namespace $NS --create-namespace \
-                      --set image.tag=$TAG --server-side=false
+                      --set image.tag=$TAG --set rollout.strategy=$STRATEGY \
+                      --set replicas=$REPLICAS --server-side=false
+
+                    # After blue-green the Service is pinned to one version. Canary needs both.
+                    if [ "$STRATEGY" = canary ]; then
+                      kubectl --context $KUBE -n $NS patch service orders --type=merge \
+                        -p '{"spec":{"selector":{"rollouts-pod-template-hash":null}}}'
+                    fi
                 '''
-                script { waitForRollout(['Paused', 'Healthy']) }
             }
         }
-        stage('Test green') {
-            steps { sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8089/actuator/health/readiness' }
-        }
-        stage('Approval') {
+        stage('Release') {
             steps {
-                timeout(time: 30, unit: 'MINUTES') {
-                    input message: "Test http://localhost:8089 then switch traffic to orders:${env.TAG}?", ok: 'Promote'
+                script {
+                    if (params.STRATEGY == 'canary') { canary() } else { blueGreen() }
                 }
-            }
-        }
-        stage('Promote') {
-            steps {
-                sh 'kubectl argo rollouts promote orders --context $KUBE -n $NS'
-                script { env.PROMOTED = 'true' }
-                script { waitForRollout(['Healthy']) }
-                sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8088/actuator/health'
             }
         }
     }
@@ -66,17 +66,63 @@ pipeline {
     }
 }
 
-// Waits until the controller has seen the latest change and reached one of the phases.
-def waitForRollout(List wanted) {
+def canary() {
+    // Step numbers 1, 3 and 5 are the pauses in rollout.yaml; 6 means finished.
+    def steps = [[index: '1', weight: 25], [index: '3', weight: 50], [index: '5', weight: 75]]
+    for (step in steps) {
+        if (waitForRollout(['Paused', 'Healthy'], step.index) == 'Healthy') { return }  // first install
+        checkHealth()
+        timeout(time: 30, unit: 'MINUTES') {
+            input message: "Canary at about ${step.weight}%. Check errors and logs. Continue?", ok: 'Continue'
+        }
+        promote()
+    }
+    env.PROMOTED = 'true'
+    waitForRollout(['Healthy'], '6')
+    checkHealth()
+}
+
+def blueGreen() {
+    if (waitForRollout(['Paused', 'Healthy'], '') == 'Paused') {
+        sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8089/actuator/health/readiness'
+        timeout(time: 30, unit: 'MINUTES') {
+            input message: "Test http://localhost:8089, then switch to orders:${env.TAG}?", ok: 'Promote'
+        }
+        promote()
+        env.PROMOTED = 'true'
+        waitForRollout(['Healthy'], '')
+    }
+    checkHealth()
+}
+
+def promote() {
+    sh 'kubectl argo rollouts promote orders --context $KUBE -n $NS'
+}
+
+def checkHealth() {
+    sh '''
+        for i in $(seq 1 20); do
+          curl -sf --retry 5 --retry-delay 2 --retry-all-errors http://localhost:8088/actuator/health > /dev/null
+        done
+    '''
+}
+
+// Waits for the controller to see the change and reach the phase (and canary step).
+def waitForRollout(List wanted, String step) {
+    def phase = ''
     sleep 5
     timeout(time: 5, unit: 'MINUTES') {
         waitUntil {
             def out = sh(returnStdout: true, script:
-                "kubectl --context $KUBE -n $NS get rollout orders " +
-                "-o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.phase}'").trim().split(' ')
-            if (out.size() < 3 || out[0] != out[1]) { return false }
+                "kubectl --context $KUBE -n $NS get rollout orders -o jsonpath=" +
+                "'{.metadata.generation}|{.status.observedGeneration}|{.status.phase}|{.status.currentStepIndex}'"
+            ).trim().split('\\|', -1)
+            if (out[0] != out[1]) { return false }
             if (out[2] == 'Degraded') { error('Rollout is Degraded') }
-            return wanted.contains(out[2])
+            phase = out[2]
+            if (!wanted.contains(phase)) { return false }
+            return step == '' || out[3] == step
         }
     }
+    return phase
 }

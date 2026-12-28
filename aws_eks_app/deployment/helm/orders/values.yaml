@@ -6,6 +6,7 @@ servicePort: 8088
 previewPort: 8089
 rollout:
   enabled: true
+  strategy: canary   # canary or blueGreen
 # Local dummy values only. Real environments use Secrets Manager.
 env:
   SPRING_PROFILES_ACTIVE: local

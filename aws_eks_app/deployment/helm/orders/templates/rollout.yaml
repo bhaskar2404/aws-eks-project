@@ -8,12 +8,27 @@ spec:
   revisionHistoryLimit: 3
   selector:
     matchLabels: { app: orders }
+  rollbackWindow:
+    revisions: 2                       # going back to a recent version skips the steps
   strategy:
+    {{- if eq .Values.rollout.strategy "canary" }}
+    canary:
+      maxSurge: 1
+      maxUnavailable: 0
+      steps:                           # each pause waits for approval in Jenkins
+        - setWeight: 25
+        - pause: {}
+        - setWeight: 50
+        - pause: {}
+        - setWeight: 75
+        - pause: {}
+    {{- else }}
     blueGreen:
       activeService: orders            # users
       previewService: orders-preview   # testers
-      autoPromotionEnabled: false      # wait for approval
-      scaleDownDelaySeconds: 300       # keep blue 5 minutes after the switch
+      autoPromotionEnabled: false
+      scaleDownDelaySeconds: 300
+    {{- end }}
   template:
     {{- include "orders.pod" . | trim | nindent 4 }}
 {{- end }}
