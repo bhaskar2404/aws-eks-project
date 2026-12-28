@@ -1,0 +1,19 @@
+{{- if .Values.rollout.enabled }}
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: orders
+spec:
+  replicas: {{ .Values.replicas }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app: orders }
+  strategy:
+    blueGreen:
+      activeService: orders            # users
+      previewService: orders-preview   # testers
+      autoPromotionEnabled: false      # wait for approval
+      scaleDownDelaySeconds: 300       # keep blue 5 minutes after the switch
+  template:
+    {{- include "orders.pod" . | trim | nindent 4 }}
+{{- end }}

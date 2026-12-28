@@ -3,6 +3,9 @@ image:
   tag: latest
 replicas: 2
 servicePort: 8088
+previewPort: 8089
+rollout:
+  enabled: true
 # Local dummy values only. Real environments use Secrets Manager.
 env:
   SPRING_PROFILES_ACTIVE: local

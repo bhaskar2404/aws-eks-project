@@ -1,4 +1,4 @@
-// Deploys the app to Docker Desktop Kubernetes. No Terraform here.
+// Blue-green deployment to Docker Desktop Kubernetes. No Terraform here.
 pipeline {
     agent any
 
@@ -9,7 +9,8 @@ pipeline {
 
     environment {
         PATH = "/opt/homebrew/bin:/usr/local/bin:${env.PATH}"
-        KUBE = 'docker-desktop'   // never deploys to any other cluster
+        KUBE = 'docker-desktop'
+        NS   = 'orders'
         TAG  = "${env.BUILD_NUMBER}"
     }
 
@@ -20,25 +21,62 @@ pipeline {
         stage('Docker build') {
             steps { dir('aws_eks_app') { sh 'docker build -t orders:$TAG .' } }
         }
+        stage('Deploy green') {
+            steps {
+                script { env.DEPLOYED = 'true' }
+                // Client-side apply keeps the selector that Argo Rollouts adds to the Services.
+                sh '''
+                    helm upgrade --install orders aws_eks_app/deployment/helm/orders \
+                      --kube-context $KUBE --namespace $NS --create-namespace \
+                      --set image.tag=$TAG --server-side=false
+                '''
+                script { waitForRollout(['Paused', 'Healthy']) }
+            }
+        }
+        stage('Test green') {
+            steps { sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8089/actuator/health/readiness' }
+        }
         stage('Approval') {
             steps {
                 timeout(time: 30, unit: 'MINUTES') {
-                    input message: "Deploy orders:${env.TAG}?", ok: 'Approve'
+                    input message: "Test http://localhost:8089 then switch traffic to orders:${env.TAG}?", ok: 'Promote'
                 }
             }
         }
-        stage('Helm deploy') {
+        stage('Promote') {
             steps {
-                // --rollback-on-failure rolls back if the pods do not become healthy.
-                sh '''
-                    helm upgrade --install orders aws_eks_app/deployment/helm/orders \
-                      --kube-context $KUBE --namespace orders --create-namespace \
-                      --set image.tag=$TAG --rollback-on-failure --timeout 5m
-                '''
+                sh 'kubectl argo rollouts promote orders --context $KUBE -n $NS'
+                script { env.PROMOTED = 'true' }
+                script { waitForRollout(['Healthy']) }
+                sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8088/actuator/health'
             }
         }
-        stage('Smoke test') {
-            steps { sh 'curl -sf --retry 10 --retry-delay 3 --retry-all-errors http://localhost:8088/actuator/health' }
+    }
+
+    post {
+        unsuccessful {
+            script {
+                if (env.PROMOTED == 'true') {
+                    sh 'kubectl argo rollouts undo orders --context $KUBE -n $NS'
+                } else if (env.DEPLOYED == 'true') {
+                    sh 'kubectl argo rollouts abort orders --context $KUBE -n $NS || true'
+                }
+            }
+        }
+    }
+}
+
+// Waits until the controller has seen the latest change and reached one of the phases.
+def waitForRollout(List wanted) {
+    sleep 5
+    timeout(time: 5, unit: 'MINUTES') {
+        waitUntil {
+            def out = sh(returnStdout: true, script:
+                "kubectl --context $KUBE -n $NS get rollout orders " +
+                "-o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.phase}'").trim().split(' ')
+            if (out.size() < 3 || out[0] != out[1]) { return false }
+            if (out[2] == 'Degraded') { error('Rollout is Degraded') }
+            return wanted.contains(out[2])
         }
     }
 }
